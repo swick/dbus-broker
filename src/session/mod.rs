@@ -8,6 +8,19 @@
 
 use libc;
 
+extern "C" {
+    fn session_mock_boot(
+        bus_address: *const libc::c_char,
+        system_bus: bool,
+        config_file: *const libc::c_char,
+    ) -> libc::c_int;
+    fn session_mock_supervise(
+        launcher_pid: libc::c_int,
+        controller_pid: libc::c_int,
+        wait_status: *mut libc::c_int,
+    ) -> libc::c_int;
+}
+
 /// Command-line Interface
 ///
 /// This structure provides all command-line handling, which currently means
@@ -40,6 +53,7 @@ pub struct Session {
     listener: Option<String>,
     bus: Option<std::process::Child>,
     ctrl: Option<std::process::Child>,
+    mock: bool,
 }
 
 impl Cli {
@@ -124,12 +138,14 @@ impl Cli {
         let mut root_flag_dbus_broker: Option<&osi::compat::OsStr> = None;
         let mut root_flag_dbus_daemon: Option<&osi::compat::OsStr> = None;
         let mut root_flag_help = help.flag();
+        let mut root_flag_version = false;
 
         let mut root_flags = args::FlagSet::with([
             args::Flag::with("config-file", args::FlagMode::Parse, &mut root_flag_config_file, Some("Path to the config file of the message broker")),
             args::Flag::with("dbus-broker", args::FlagMode::Parse, &mut root_flag_dbus_broker, Some("Name or path of the dbus-broker executable")),
             args::Flag::with("dbus-daemon", args::FlagMode::Parse, &mut root_flag_dbus_daemon, Some("Name or path of the dbus-daemon executable")),
             args::Flag::with("help", args::FlagMode::Set, &mut root_flag_help, Some("Show usage information and exit")),
+            args::Flag::with("version", args::FlagMode::Set, &mut root_flag_version, Some("Print the version and exit")),
         ]);
         let mut commands = args::CommandSet::with([
             args::Command::with(&[], &mut root_params, &mut root_flags, None),
@@ -160,6 +176,14 @@ impl Cli {
             Err(()) => return Err(Self::ERROR_SELF),
             Ok(true) => return Ok(None),
             Ok(false) => {},
+        }
+
+        if root_flag_version {
+            <std::io::Stdout as std::io::Write>::write_fmt(
+                &mut std::io::stdout(),
+                format_args!("dbus-run-session (dbus-broker-session)\n"),
+            ).expect("STDOUT must be writable");
+            return Ok(None);
         }
 
         let v_config_file = root_flag_config_file.map(|v| v.as_osstr().to_owned());
@@ -449,7 +473,8 @@ impl Config {
     }
 
     // Create a random bus address for dbus-broker.
-    fn db_address() -> String {
+    // Create a random socket-name suffix, like dbus-daemon(1) does.
+    fn db_address_suffix() -> String {
         let random: &[u8; 16] = unsafe {
             let p = libc::getauxval(libc::AT_RANDOM) as *const [u8; 16];
             assert!(!p.is_null());
@@ -457,7 +482,7 @@ impl Config {
         };
 
         format!(
-            "/tmp/dbus-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             random[0],
             random[1],
             random[2],
@@ -467,6 +492,10 @@ impl Config {
             random[6],
             random[7],
         )
+    }
+
+    fn db_address() -> String {
+        format!("/tmp/dbus-{}", Self::db_address_suffix())
     }
 
     // Create the listener socket for dbus-broker, using a random bus address.
@@ -497,26 +526,29 @@ impl Config {
     }
 
     // Spawn dbus-broker and perform initial setup routines.
-    fn db_spawn(&self) -> Result<(std::process::Child, Option<String>), u8> {
-        // Assemble the dbus-broker-launch cmdline.
-        let arg0_default: std::ffi::OsString = "dbus-broker-launch".to_string().into();
-        let arg0 = self.dbus_broker.as_ref().unwrap_or(&arg0_default);
+    // Spawn the dbus-broker launcher on a pre-bound listener socket.
+    //
+    // The listener socket is passed to the launcher as if it was
+    // socket-activated by systemd, via `LISTEN_FDS` and friends.
+    fn bus_spawn(
+        arg0: &std::ffi::OsString,
+        scope: &str,
+        config_file: &Option<std::ffi::OsString>,
+        listener_fd: std::os::fd::OwnedFd,
+    ) -> Result<std::process::Child, u8> {
         let mut cmd = std::process::Command::new(arg0);
 
         cmd.arg("--audit");
-        cmd.arg("--scope=user");
+        cmd.arg("--scope");
+        cmd.arg(scope);
 
-        if let Some(config_file) = self.config_file.as_ref() {
+        if let Some(config_file) = config_file.as_ref() {
             cmd.arg("--config-file");
             cmd.arg(config_file);
         }
 
         // Ensure the message broker is terminated on failure.
         Self::pdeathsig_sigterm(&mut cmd);
-
-        // Create the listener socket and clear FD_CLOEXEC.
-        let addr = Self::db_address();
-        let listener_fd = Self::db_listener(&addr)?;
 
         // Ensure `LISTEN_PID` is set to the child pid. This requires
         // allocations and `libc::setenv()` calls after `fork(2)`, but there
@@ -601,12 +633,26 @@ impl Config {
             |v| Cli::error_self(format_args!("Cannot execute dbus-broker launcher: {}", v)),
         )?;
 
-        // Set bus address for all following processes.
-        std::env::set_var(
-            "DBUS_SESSION_BUS_ADDRESS",
-            format!("unix:path={}", addr),
-        );
+        Ok(handle)
+    }
 
+    fn db_spawn(&self) -> Result<(std::process::Child, Option<String>), u8> {
+        // Assemble the dbus-broker-launch cmdline.
+        let arg0_default: std::ffi::OsString = "dbus-broker-launch".to_string().into();
+        let arg0 = self.dbus_broker.as_ref().unwrap_or(&arg0_default).clone();
+
+        // Create the listener socket and clear FD_CLOEXEC.
+        let addr = Self::db_address();
+        let listener_fd = Self::db_listener(&addr)?;
+
+        // The launcher must use the new bus as its regular bus, so it does
+        // not require an ambient session bus in constrained environments.
+        // Note that this must not use `Command::env()`, since any explicit
+        // environment modification makes the rust implementation ignore the
+        // `setenv()` calls of the pre-exec hooks.
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", addr));
+
+        let handle = Self::bus_spawn(&arg0, "user", &self.config_file, listener_fd)?;
         Ok((handle, Some(addr)))
     }
 
@@ -620,6 +666,51 @@ impl Config {
         )?;
 
         Ok(handle)
+    }
+
+    // Boot the systemd service mock on the given bus.
+    //
+    // The launcher requires an org.freedesktop.systemd1 service on its
+    // regular bus for service activation. Without an ambient session bus,
+    // we provide a mock on the new bus ourselves. This must happen before
+    // the session controller is spawned, so no activation can race the
+    // name acquisition.
+    fn mock_boot(address: &str, system: bool, config_file: Option<&std::ffi::OsStr>) -> bool {
+        let cstr = match std::ffi::CString::new(address) {
+            Ok(v) => v,
+            Err(_) => {
+                Cli::warning(format_args!("Invalid bus address for systemd service mock"));
+                return false;
+            },
+        };
+
+        let config = match config_file.map(
+            |v| <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::as_bytes(v),
+        ).map(std::ffi::CString::new) {
+            None => None,
+            Some(Ok(v)) => Some(v),
+            Some(Err(_)) => {
+                Cli::warning(format_args!("Invalid configuration file path"));
+                return false;
+            },
+        };
+
+        let r = unsafe {
+            session_mock_boot(
+                cstr.as_ptr(),
+                system,
+                config.as_ref().map_or(
+                    std::ptr::null(),
+                    |v| v.as_ptr(),
+                ),
+            )
+        };
+        if r < 0 {
+            Cli::warning(format_args!("Cannot provide systemd service mock: {}", r));
+            false
+        } else {
+            true
+        }
     }
 
     /// Initiate a new session
@@ -637,6 +728,16 @@ impl Config {
             };
         session.listener = listener;
         session.bus = Some(bus);
+
+        if session.listener.is_some() {
+            let addr = session.listener.as_ref().unwrap();
+            session.mock = Self::mock_boot(
+                &format!("unix:path={}", addr),
+                false,
+                self.config_file.as_deref(),
+            );
+        }
+
         session.ctrl = Some(self.ctrl_spawn()?);
 
         Ok(session)
@@ -649,6 +750,7 @@ impl Session {
             listener: None,
             bus: None,
             ctrl: None,
+            mock: false,
         }
     }
 
@@ -733,6 +835,47 @@ impl Session {
             }
         }
     }
+
+    /// Wait for session controller to exit, serving the systemd mock
+    ///
+    /// Run the event loop of the systemd service mock while waiting for the
+    /// session controller to exit. Then tear down the message broker and
+    /// forward the exit code of the session controller to the caller.
+    ///
+    /// If the message broker exits before the session controller, a warning
+    /// is triggered but the session controller is still monitored. The
+    /// supervision loop tears the message broker down when the session
+    /// controller exits, so the children are not signalled again when this
+    /// object is dropped.
+    pub fn wait_mock(mut self) -> Result<(), u8> {
+        let launcher_pid = self.bus.as_ref().map(|v| v.id() as i32).unwrap_or(-1);
+        let ctrl_pid = self.ctrl.as_ref().map(|v| v.id() as i32).unwrap_or(-1);
+
+        let mut status: i32 = 0;
+        let r = unsafe { session_mock_supervise(launcher_pid, ctrl_pid, &mut status) };
+        if r < 0 {
+            return Err(Cli::error_self(format_args!(
+                "waiting for sub-processes failed: {}",
+                r
+            )));
+        }
+
+        // The supervision loop tore down the message broker, and both
+        // sub-processes were reaped. Forget them, so they are not signalled
+        // again when this object is dropped.
+        self.bus = None;
+        self.ctrl = None;
+
+        if libc::WIFEXITED(status) {
+            Err(libc::WEXITSTATUS(status) as u8)
+        } else if libc::WIFSIGNALED(status) {
+            Err(Cli::ERROR_SIGNAL + (libc::WTERMSIG(status) as u8))
+        } else {
+            Err(Cli::error_self(format_args!(
+                "session controller was terminated unexpectedly"
+            )))
+        }
+    }
 }
 
 // Implement process and file cleanup on drop
@@ -796,7 +939,12 @@ pub fn run(args: &[*mut u8]) -> i32 {
     };
 
     // Wait for the session controller to exit.
-    match session.wait() {
+    let r = if session.mock {
+        session.wait_mock()
+    } else {
+        session.wait()
+    };
+    match r {
         Ok(_) => {},
         Err(v) => return v.into(),
     }
