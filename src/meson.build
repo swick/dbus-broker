@@ -261,14 +261,21 @@ if use_launcher
                 ],
                 dependencies: [
                         dep_bus,
-                        dep_cini,
-                        dep_cshquote,
                 ],
                 install: true,
                 link_depends: [
                         exe_dbus_broker,
                 ],
         )
+
+        if get_option('compat-symlinks')
+                install_symlink('dbus-daemon',
+                                pointing_to: 'dbus-broker-session',
+                                install_dir: get_option('bindir'))
+                install_symlink('dbus-run-session',
+                                pointing_to: 'dbus-broker-session',
+                                install_dir: get_option('bindir'))
+        endif
 endif
 
 #
